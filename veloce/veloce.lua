@@ -18,15 +18,22 @@ function App.new()
 
     app._routes = {
         GET = {},
+        HEAD = {},
         POST = {},
         PUT = {},
+        PATCH = {},
         DELETE = {},
     }
     app._routeLookup = {
         GET = {},
+        HEAD = {},
         POST = {},
         PUT = {},
+        PATCH = {},
         DELETE = {},
+    }
+    app._dynamicRoutes = {
+        GET = {}, HEAD = {}, POST = {}, PUT = {}, PATCH = {}, DELETE = {}
     }
 
     function app.use(...)
@@ -93,6 +100,20 @@ function App.new()
             path = normalizedPath,
             funcs = {}
         }
+        local segments = {}
+        local dynamic = false
+        for segment in normalizedPath:gmatch("[^/]+") do
+            if segment:sub(1, 1) == ":" then
+                if not segment:sub(2):match("^[%a_][%w_]*$") then
+                    error("Nome de parâmetro de rota inválido: " .. segment)
+                end
+                dynamic = true
+            end
+            segments[#segments + 1] = segment
+        end
+        if dynamic then
+            route.segments = segments
+        end
 
         for i, func in ipairs(args) do
             if type(func) ~= "function" then
@@ -105,6 +126,9 @@ function App.new()
         end
 
         table.insert(app._routes[method], route)
+        if dynamic then
+            table.insert(app._dynamicRoutes[method], route)
+        end
         if not app._routeLookup[method][normalizedPath] then
             app._routeLookup[method][normalizedPath] = route
         end
@@ -118,8 +142,16 @@ function App.new()
         register("POST", path, ...)
     end
 
+    function app.head(path, ...)
+        register("HEAD", path, ...)
+    end
+
     function app.put(path, ...)
         register("PUT", path, ...)
+    end
+
+    function app.patch(path, ...)
+        register("PATCH", path, ...)
     end
 
     function app.delete(path, ...)

@@ -1,22 +1,18 @@
 package = "veloce"
-version = "1.0-2"
+version = "1.0.3-1"
 
 source = {
     url = "git+https://github.com/Victor-Augusto-Aluno-Cps/veloce.git",
-    tag = "v1.0.1"
+    tag = "v1.0.3"
 }
 
 description = {
-    summary = "A fast and lightweight Lua framework for building servers",
-
+    summary = "A fast and lightweight Lua framework for building HTTP servers",
     detailed = [[
-Veloce is a fast and lightweight framework for building servers in Lua.
-
-It provides a simple and flexible API for creating HTTP servers,
-handling requests and responses, defining routes, and building
-web applications and backend services with Lua.
+Veloce is a lightweight HTTP server framework for Lua 5.1 and newer.
+It supports routing, middleware, JSON, bounded request queues and a
+configurable pool of Lua Lanes workers.
 ]],
-
     homepage = "https://github.com/Victor-Augusto-Aluno-Cps/veloce",
     license = "MIT"
 }
@@ -29,15 +25,12 @@ dependencies = {
 
 build = {
     type = "builtin",
-
     modules = {
         ["veloce"] = "veloce/init.lua",
         ["veloce.veloce"] = "veloce/veloce.lua",
-
         ["veloce.core.aplication"] = "veloce/core/aplication.lua",
         ["veloce.core.functions"] = "veloce/core/functions.lua",
         ["veloce.core.server"] = "veloce/core/server.lua",
-
         ["veloce.utils.json"] = "veloce/utils/json.lua",
         ["veloce.utils.path"] = "veloce/utils/path.lua",
         ["veloce.utils.status"] = "veloce/utils/status.lua"

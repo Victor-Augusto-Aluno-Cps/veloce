@@ -17,16 +17,14 @@ local mimeTypes = {
 local MAX_HEADER_SIZE = 16384
 local MAX_BODY_SIZE = 1048576
 local MAX_CLIENTS = 256
+local MAX_ACCEPTS_PER_TICK = 64
 local CLIENT_TIMEOUT = 30
+local HEADER_TIMEOUT = 10
 local READ_SIZE = 8192
 local WORKER_WAKE_SIGNAL = "w"
+local METHOD_ORDER = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" }
 
-local function closeClient(clients, client)
-    clients[client] = nil
-    client:close()
-end
-
-local function newResponse()
+local function newResponse(method)
     local res = {
         statuscode = 200,
         headers = {},
@@ -63,9 +61,18 @@ local function newResponse()
         end
 
         body = tostring(body or "")
-        res.headers["content-type"] =
-            res.headers["content-type"] or "text/plain; charset=utf-8"
-        res.headers["content-length"] = #body
+        local noBody = res.statuscode < 200 or res.statuscode == 204
+            or res.statuscode == 205
+            or res.statuscode == 304
+        if noBody then
+            body = ""
+            res.headers["content-type"] = nil
+            res.headers["content-length"] = nil
+        else
+            res.headers["content-type"] =
+                res.headers["content-type"] or "text/plain; charset=utf-8"
+            res.headers["content-length"] = #body
+        end
         res.headers.connection = "close"
 
         local statusMessage = status_.code(res.statuscode) or "Unknown Status"
@@ -96,7 +103,7 @@ local function newResponse()
         end
 
         response[#response + 1] = "\r\n"
-        response[#response + 1] = body
+        response[#response + 1] = method == "HEAD" and "" or body
         res.output = table.concat(response)
         res.finished = true
 
@@ -106,81 +113,138 @@ local function newResponse()
     return res
 end
 
-local function prepareRequest(client, buffer)
-    local headerEnd = buffer:find("\r\n\r\n", 1, true)
+local SERVICE_UNAVAILABLE = newResponse().status(503).send("Service Unavailable").output
+local SERVER_BUSY = newResponse().status(503).send("Server Busy").output
+local INTERNAL_ERROR = newResponse().status(500).send("Internal Server Error").output
 
-    if not headerEnd then
-        if #buffer > MAX_HEADER_SIZE then
+local function prepareRequest(client, state)
+    local buffer = state.input
+    local head = state.head
+    if not head then
+        local headerEnd = buffer:find("\r\n\r\n", 1, true)
+
+        if not headerEnd then
+            if #buffer > MAX_HEADER_SIZE then
+                return nil, 431, "Request Header Fields Too Large"
+            end
+            return nil
+        end
+
+        if headerEnd - 1 > MAX_HEADER_SIZE then
             return nil, 431, "Request Header Fields Too Large"
         end
-        return nil
-    end
 
-    if headerEnd - 1 > MAX_HEADER_SIZE then
-        return nil, 431, "Request Header Fields Too Large"
-    end
-
-    local headerBlock = buffer:sub(1, headerEnd - 1)
-    local requestLine, headerLines = headerBlock:match("^([^\r\n]+)\r\n(.*)$")
-    if not requestLine then
-        requestLine = headerBlock
-        headerLines = ""
-    end
-
-    local method, requestTarget, version =
-        requestLine:match("^(%S+)%s+(%S+)%s+(HTTP/%d%.%d)$")
-
-    if not method then
-        return nil, 400, "Bad Request"
-    end
-
-    local headers = {}
-    for line in (headerLines .. "\r\n"):gmatch("(.-)\r\n") do
-        if line ~= "" then
-            local key, value = line:match("^([%w!#$%%&'*+.^_`|~-]+):%s*(.*)$")
-            if not key or value:find("[\r\n]") then
-                return nil, 400, "Bad Request"
-            end
-
-            key = key:lower()
-            if headers[key] and key == "content-length" then
-                return nil, 400, "Bad Request"
-            end
-            headers[key] = headers[key] and (headers[key] .. ", " .. value) or value
+        local headerBlock = buffer:sub(1, headerEnd - 1)
+        local requestLine, headerLines = headerBlock:match("^([^\r\n]+)\r\n(.*)$")
+        if not requestLine then
+            requestLine = headerBlock
+            headerLines = ""
         end
-    end
 
-    if headers["transfer-encoding"] then
-        return nil, 501, "Not Implemented"
-    end
+        local method, requestTarget, version =
+            requestLine:match("^([%w!#$%%&'*+.^_`|~-]+) ([^%s]+) (HTTP/%d%.%d)$")
 
-    local contentLength = 0
-    if headers["content-length"] then
-        if not headers["content-length"]:match("^%d+$") then
+        if not method or requestTarget:sub(1, 1) ~= "/"
+            or requestTarget:find("[%z\1-\31\127#]") then
+            return nil, 400, "Bad Request"
+        end
+        local percent = 1
+        while true do
+            percent = requestTarget:find("%", percent, true)
+            if not percent then break end
+            local hex = requestTarget:sub(percent + 1, percent + 2)
+            if not hex:match("^%x%x$") then
+                return nil, 400, "Bad Request"
+            end
+            local byte = tonumber(hex, 16)
+            if byte < 32 or byte == 127 then
+                return nil, 400, "Bad Request"
+            end
+            percent = percent + 3
+        end
+        if version ~= "HTTP/1.1" and version ~= "HTTP/1.0" then
+            return nil, 505, "HTTP Version Not Supported"
+        end
+
+        local headers = {}
+        if headerLines ~= "" then
+            for line in (headerLines .. "\r\n"):gmatch("(.-)\r\n") do
+                local key, value = line:match("^([%w!#$%%&'*+.^_`|~-]+):[ \t]*(.*)$")
+                if not key or value:find("[%z\1-\8\10-\31\127]") then
+                    return nil, 400, "Bad Request"
+                end
+
+                key = key:lower()
+                if headers[key] and (key == "content-length" or key == "host") then
+                    return nil, 400, "Bad Request"
+                end
+                headers[key] = headers[key] and (headers[key] .. ", " .. value) or value
+            end
+        end
+
+        if version == "HTTP/1.1" and (not headers.host or headers.host == "") then
+            return nil, 400, "Bad Request"
+        end
+        if headers.host and headers.host:find("[%s/,#@\\]") then
             return nil, 400, "Bad Request"
         end
 
-        contentLength = tonumber(headers["content-length"])
-        if not contentLength then
+        if headers["transfer-encoding"] and headers["content-length"] then
             return nil, 400, "Bad Request"
-        elseif contentLength > MAX_BODY_SIZE then
-            return nil, 413, "Content Too Large"
         end
+        if headers["transfer-encoding"] then
+            return nil, 501, "Not Implemented"
+        end
+        if headers.expect then
+            return nil, 417, "Expectation Failed"
+        end
+
+        local contentLength = 0
+        if headers["content-length"] then
+            if not headers["content-length"]:match("^%d+$") then
+                return nil, 400, "Bad Request"
+            end
+
+            contentLength = tonumber(headers["content-length"])
+            if not contentLength then
+                return nil, 400, "Bad Request"
+            elseif contentLength > MAX_BODY_SIZE then
+                return nil, 413, "Content Too Large"
+            end
+        end
+        head = {
+            method = method, target = requestTarget, version = version,
+            headers = headers, bodyStart = headerEnd + 4,
+            contentLength = contentLength
+        }
+        state.head = head
+        state.deadline = socket.gettime() + CLIENT_TIMEOUT
     end
 
-    local bodyStart = headerEnd + 4
-    if #buffer - bodyStart + 1 < contentLength then
-        return nil
+    local body
+    if state.bodyChunks then
+        if state.bodySize < head.contentLength then
+            return nil
+        end
+        body = table.concat(state.bodyChunks):sub(1, head.contentLength)
+    else
+        if #buffer - head.bodyStart + 1 < head.contentLength then
+            state.bodyChunks = { buffer:sub(head.bodyStart) }
+            state.bodySize = #state.bodyChunks[1]
+            state.input = nil
+            return nil
+        end
+        body = buffer:sub(head.bodyStart, head.bodyStart + head.contentLength - 1)
     end
 
     local req = {
-        method = method,
-        path = requestTarget,
-        version = version,
-        headers = headers,
+        method = head.method,
+        path = head.target,
+        version = head.version,
+        headers = head.headers,
         query = {},
         params = {},
-        body = buffer:sub(bodyStart, bodyStart + contentLength - 1),
+        body = body,
         ip = client:getpeername()
     }
 
@@ -191,7 +255,8 @@ local function prepareRequest(client, buffer)
     end
 
     req.path = path_.normalize(req.path)
-    req.hostname = headers.host or ""
+    req._normalized = true
+    req.hostname = head.headers.host or ""
     return req
 end
 
@@ -203,20 +268,39 @@ local function processRequest(app, req)
         return req.headers[name:lower()]
     end
 
-    local res = newResponse()
+    local res = newResponse(req.method)
     local route = path_.findRoute(app, req)
+    if not route and req.method == "HEAD" then
+        local getRequest = { method = "GET", path = req.path, _normalized = true }
+        route = path_.findRoute(app, getRequest)
+        req.params = getRequest.params or {}
+    end
 
     if not route then
-        res.status(404).send("Cannot " .. req.method .. " " .. req.path)
+        local allowed = {}
+        for _, method in ipairs(METHOD_ORDER) do
+            if path_.findRoute(app,
+                { method = method, path = req.path, _normalized = true }) then
+                allowed[#allowed + 1] = method
+                if method == "GET" and not path_.findRoute(app,
+                    { method = "HEAD", path = req.path, _normalized = true }) then
+                    allowed[#allowed + 1] = "HEAD"
+                end
+            end
+        end
+        if #allowed == 0 then
+            res.status(404).send("Cannot " .. req.method .. " " .. req.path)
+        else
+            allowed[#allowed + 1] = "OPTIONS"
+            res.headers.allow = table.concat(allowed, ", ")
+            if req.method == "OPTIONS" then
+                res.status(204).send("")
+            else
+                res.status(405).send("Method Not Allowed")
+            end
+        end
     else
-        local chain = {}
-        for _, handler in ipairs(app._middlewares) do
-            chain[#chain + 1] = handler
-        end
-        for _, handler in ipairs(route.funcs) do
-            chain[#chain + 1] = handler
-        end
-        functions_.exe(chain, req, res)
+        functions_.exe(route.stack, req, res)
     end
 
     return res.output
@@ -250,9 +334,7 @@ local function workerLoop(linda, app, wakeHost, wakePort)
         local ok, output = pcall(processRequest, app, job.request)
         if not ok then
             io.stderr:write("Veloce worker error:\n", tostring(output), "\n")
-            local res = newResponse()
-            res.status(500).send("Internal Server Error")
-            output = res.output
+            output = INTERNAL_ERROR
         end
 
         local sent, sendErr = linda:send("results", {
@@ -281,19 +363,24 @@ local function listen(app, port, ...)
         host = table.remove(args, 1)
     end
 
-    if not host then
-        local udp = socket.udp()
-        local peerOk = udp:setpeername("8.8.8.8", 80)
-        if peerOk then
-            host = udp:getsockname()
-        end
-        udp:close()
-        host = host or "*"
-    end
+    host = host or "*"
 
     for index, callback in ipairs(args) do
         if type(callback) ~= "function" then
             error(("Argumento #%d precisa ser uma function"):format(index))
+        end
+    end
+
+    for _, routes in pairs(app._routes) do
+        for _, route in ipairs(routes) do
+            local stack = {}
+            for _, handler in ipairs(app._middlewares) do
+                stack[#stack + 1] = handler
+            end
+            for _, handler in ipairs(route.funcs) do
+                stack[#stack + 1] = handler
+            end
+            route.stack = stack
         end
     end
 
@@ -345,9 +432,8 @@ local function listen(app, port, ...)
         workerLoop
     )
     local workerApp = {
-        _middlewares = app._middlewares,
-        _routes = app._routes,
-        _routeLookup = app._routeLookup
+        _routeLookup = app._routeLookup,
+        _dynamicRoutes = app._dynamicRoutes
     }
     local workers = {}
     for index = 1, app._workers do
@@ -385,13 +471,24 @@ local function listen(app, port, ...)
     end
 
     local clients = {}
+    local clientCount = 0
     local requestClients = {}
     local nextRequestId = 0
-    local pendingRequests = 0
+
+    local function closeClient(client)
+        local state = clients[client]
+        if not state then return end
+        if state.requestId then
+            requestClients[state.requestId] = nil
+        end
+        clients[client] = nil
+        clientCount = clientCount - 1
+        client:close()
+    end
 
     local function failServer(message)
         for client in pairs(clients) do
-            closeClient(clients, client)
+            closeClient(client)
         end
         wakeReceiver:close()
         server:close()
@@ -419,13 +516,17 @@ local function listen(app, port, ...)
 
             local client = requestClients[result.id]
             requestClients[result.id] = nil
-            pendingRequests = pendingRequests - 1
             local state = client and clients[client]
             if state then
-                state.pending = nil
-                state.output = result.output
-                state.offset = 1
-                state.lastActivity = socket.gettime()
+                if socket.gettime() >= state.deadline then
+                    closeClient(client)
+                else
+                    state.pending = nil
+                    state.requestId = nil
+                    state.output = result.output
+                    state.offset = 1
+                    state.deadline = socket.gettime() + CLIENT_TIMEOUT
+                end
             end
         end
     end
@@ -470,12 +571,9 @@ local function listen(app, port, ...)
         local selectTimeout
         local now = socket.gettime()
         for _, state in pairs(clients) do
-            if not state.pending then
-                local untilTimeout =
-                    CLIENT_TIMEOUT - (now - state.lastActivity)
-                if selectTimeout == nil or untilTimeout < selectTimeout then
-                    selectTimeout = math.max(0, untilTimeout)
-                end
+            local untilTimeout = state.deadline - now
+            if selectTimeout == nil or untilTimeout < selectTimeout then
+                selectTimeout = math.max(0, untilTimeout)
             end
         end
 
@@ -488,12 +586,7 @@ local function listen(app, port, ...)
         else
             for _, ready in ipairs(readyRead) do
                 if ready == server then
-                    local clientCount = 0
-                    for _ in pairs(clients) do
-                        clientCount = clientCount + 1
-                    end
-
-                    while true do
+                    for _ = 1, MAX_ACCEPTS_PER_TICK do
                         local client, acceptErr = server:accept()
                         if not client then
                             if acceptErr ~= "timeout" then
@@ -505,14 +598,12 @@ local function listen(app, port, ...)
 
                         client:settimeout(0)
                         if clientCount >= MAX_CLIENTS then
-                            local res = newResponse()
-                            res.status(503).send("Service Unavailable")
-                            client:send(res.output)
+                            client:send(SERVICE_UNAVAILABLE)
                             client:close()
                         else
                             clients[client] = {
                                 input = "",
-                                lastActivity = socket.gettime()
+                                deadline = socket.gettime() + HEADER_TIMEOUT
                             }
                             clientCount = clientCount + 1
                         end
@@ -521,15 +612,23 @@ local function listen(app, port, ...)
                     drainWakeSignals()
                 else
                     local state = clients[ready]
+                    if state and socket.gettime() >= state.deadline then
+                        closeClient(ready)
+                        state = nil
+                    end
                     if state then
                         local data, receiveErr, partial = ready:receive(READ_SIZE)
                         local chunk = data or partial
 
                         if chunk and #chunk > 0 then
-                            state.lastActivity = socket.gettime()
-                            state.input = state.input .. chunk
+                            if state.bodyChunks then
+                                state.bodyChunks[#state.bodyChunks + 1] = chunk
+                                state.bodySize = state.bodySize + #chunk
+                            else
+                                state.input = state.input .. chunk
+                            end
                             local ok, requestOrErrorCode, errorCode, errorMessage = pcall(
-                                prepareRequest, ready, state.input
+                                prepareRequest, ready, state
                             )
 
                             if not ok then
@@ -538,10 +637,9 @@ local function listen(app, port, ...)
                                     tostring(requestOrErrorCode),
                                     "\n"
                                 )
-                                local res = newResponse()
-                                res.status(500).send("Internal Server Error")
-                                state.output = res.output
+                                state.output = INTERNAL_ERROR
                                 state.offset = 1
+                                state.deadline = socket.gettime() + CLIENT_TIMEOUT
                             elseif requestOrErrorCode then
                                 nextRequestId = nextRequestId + 1
                                 local requestId = nextRequestId
@@ -553,21 +651,26 @@ local function listen(app, port, ...)
                                 if queued then
                                     requestClients[requestId] = ready
                                     state.pending = true
-                                    pendingRequests = pendingRequests + 1
+                                    state.requestId = requestId
+                                    state.input = nil
+                                    state.head = nil
+                                    state.bodyChunks = nil
+                                    state.bodySize = nil
+                                    state.deadline = socket.gettime() + CLIENT_TIMEOUT
                                 else
-                                    local res = newResponse()
-                                    res.status(503).send("Server Busy")
-                                    state.output = res.output
+                                    state.output = SERVER_BUSY
                                     state.offset = 1
+                                    state.deadline = socket.gettime() + CLIENT_TIMEOUT
                                 end
                             elseif errorCode then
                                 local res = newResponse()
                                 res.status(errorCode).send(errorMessage)
                                 state.output = res.output
                                 state.offset = 1
+                                state.deadline = socket.gettime() + CLIENT_TIMEOUT
                             end
                         elseif receiveErr ~= "timeout" then
-                            closeClient(clients, ready)
+                            closeClient(ready)
                         end
                     end
                 end
@@ -582,15 +685,15 @@ local function listen(app, port, ...)
                         client:send(state.output, state.offset)
                     lastSent = lastSent or partial
 
-                    if lastSent then
+                    if lastSent and lastSent >= state.offset then
                         state.offset = lastSent + 1
-                        state.lastActivity = socket.gettime()
+                        state.deadline = socket.gettime() + CLIENT_TIMEOUT
                     end
 
                     if state.offset > #state.output then
-                        closeClient(clients, client)
+                        closeClient(client)
                     elseif sendErr and sendErr ~= "timeout" then
-                        closeClient(clients, client)
+                        closeClient(client)
                     end
                 end
             end
@@ -599,8 +702,8 @@ local function listen(app, port, ...)
 
         local now = socket.gettime()
         for client, state in pairs(clients) do
-            if not state.pending and now - state.lastActivity > CLIENT_TIMEOUT then
-                closeClient(clients, client)
+            if now >= state.deadline then
+                closeClient(client)
             end
         end
     end

@@ -65,6 +65,22 @@ app.get("/typed", function(req, res)
     res.type("html").send("<p>typed response</p>")
 end)
 
+app.head("/head-only", function(req, res)
+    res.status(202).send("hidden")
+end)
+
+app.patch("/resource", function(req, res)
+    res.send(req.body)
+end)
+
+app.get("/not-modified", function(req, res)
+    res.status(304).send("discard this body")
+end)
+
+app.get("/reset-content", function(req, res)
+    res.status(205).send("discard this body")
+end)
+
 app.get("/redirect", function(req, res)
     res.redirect("/json")
 end)
@@ -91,6 +107,14 @@ app.get("/fast", function(req, res)
     res.send(req.query.id or "missing")
 end)
 
+app.get("/users/:id", function(req, res)
+    res.send(req.params.id)
+end)
+
+app.get("/users/me", function(req, res)
+    res.send("static")
+end)
+
 app.post("/echo", function(req, res)
     res.status(201).send(req.body)
 end)
@@ -100,7 +124,7 @@ app.put("/echo", function(req, res)
 end)
 
 app.delete("/resource", function(req, res)
-    res.status(204).send("")
+    res.status(204).send("discard this body")
 end)
 
 app.listen(38081, "127.0.0.1")

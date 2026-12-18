@@ -15,23 +15,57 @@ function path.decodeUrl(str)
 end
 
 function path.findRoute(app, req)
+    local normalized = req._normalized and req.path or path.normalize(req.path)
     local routeLookup = app._routeLookup and app._routeLookup[req.method]
     if routeLookup then
-        local route = routeLookup[path.normalize(req.path)]
+        local route = routeLookup[normalized]
         if route then
+            req.params = {}
             return route
         end
     end
 
-    local routes = app._routes[req.method]
+    local routes = (app._dynamicRoutes and app._dynamicRoutes[req.method])
+        or (app._routes and app._routes[req.method])
 
-    if not routes then
+    if not routes or #routes == 0 then
         return nil
     end
 
+    local requestSegments = {}
+    for segment in normalized:gmatch("[^/]+") do
+        requestSegments[#requestSegments + 1] = segment
+    end
+
     for _, route in ipairs(routes) do
-        if path.normalize(route.path) == path.normalize(req.path) then
-            return route
+        local routeSegments = route.segments
+        if not routeSegments then
+            routeSegments = {}
+            for segment in route.path:gmatch("[^/]+") do
+                routeSegments[#routeSegments + 1] = segment
+            end
+        end
+
+        if #routeSegments == #requestSegments then
+            local params = {}
+            local matches = true
+            for index, segment in ipairs(routeSegments) do
+                if segment:sub(1, 1) == ":" and #segment > 1 then
+                    params[segment:sub(2)] = requestSegments[index]:gsub(
+                        "%%(%x%x)",
+                        function(hex)
+                            return string.char(tonumber(hex, 16))
+                        end
+                    )
+                elseif segment ~= requestSegments[index] then
+                    matches = false
+                    break
+                end
+            end
+            if matches then
+                req.params = params
+                return route
+            end
         end
     end
 

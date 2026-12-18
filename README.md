@@ -2,6 +2,39 @@
 
 Veloce is a small HTTP server framework for Lua 5.1+, LuaSocket and Lua Lanes.
 
+Install the latest published version with `luarocks install veloce`.
+
+## Quick start
+
+Create an application after installing the package with LuaRocks:
+
+```lua
+local App = require("veloce")
+local app = App.new()
+
+app.get("/users/:id", function(req, res)
+    res.json({ id = req.params.id, search = req.query.q })
+end)
+
+app.listen(3000, "127.0.0.1")
+```
+
+Pass an explicit host to `listen` when you want to restrict the bind address;
+without one, the server listens on all interfaces.
+
+Routes support `GET`, `HEAD`, `POST`, `PUT`, `PATCH` and `DELETE`. `HEAD`
+falls back to `GET` when no explicit `HEAD` route exists; the response includes
+the representation's content length but no body. Static routes take precedence
+over parameterized routes. `req.params` holds decoded named segments,
+`req.query` holds query-string values (repeated keys become arrays), and
+`req.body` is a raw string. Other methods on a known path return `405` with
+an `Allow` header; `OPTIONS` returns that header with status `204`.
+
+`res.status(code)`, `res.type(mime)`, `res.send(body)`, `res.json(value)` and
+`res.redirect(url, code)` can be chained. JSON `null` is represented by
+`require("veloce.utils.json").null`, including when decoding arrays or objects.
+An empty Lua table encodes as `[]`; use `json.object()` to encode `{}`.
+
 ## Concurrency
 
 The server uses a pool of four OS threads by default, so up to four request
@@ -22,8 +55,11 @@ responses. There is no timed polling for worker results, and the loop can sleep
 until a socket event or the next client-idle deadline.
 
 Request headers are limited to 16 KiB, request bodies to 1 MiB, and the server
-keeps at most 256 clients active at a time. Connections idle for more than 30
-seconds are closed.
+keeps at most 256 clients active at a time. Headers must complete within 10
+seconds; bodies and worker responses have a 30-second deadline. Slow output
+connections have a 30-second idle timeout. HTTP/1.0 and HTTP/1.1 origin-form
+requests are supported;
+chunked request bodies and persistent connections are not supported.
 
 The app's routes and middleware must be registered before calling `listen`.
 
@@ -41,3 +77,15 @@ parallelism check.
 
 For manual requests in VS Code's REST Client, start the example app with
 `lua main.lua` and run the requests in [`tests/.http`](./tests/.http).
+
+## Release
+
+The current release is `1.0.3-1`, sourced from the `v1.0.3` Git tag. After
+the tag is available on GitHub, publish both release artifacts with:
+
+```sh
+luarocks upload veloce-1.0.3-1.rockspec veloce-1.0.3-1.src.rock
+```
+
+The source rock contains the exact tagged source tree and can be installed
+independently of the GitHub repository.

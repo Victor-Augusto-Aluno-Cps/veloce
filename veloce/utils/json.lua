@@ -1,4 +1,16 @@
 local json = {}
+json.null = {}
+
+local MAX_DEPTH = 128
+local objectMarker = {}
+
+function json.object(value)
+    value = value or {}
+    if type(value) ~= "table" then
+        error("json.object expects a table")
+    end
+    return setmetatable(value, objectMarker)
+end
 
 local controlEscapes = {
     ["\b"] = "\\b",
@@ -37,10 +49,10 @@ local function isArray(value)
     return true
 end
 
-local function encodeValue(value)
+local function encodeValue(value, active, depth)
     local valueType = type(value)
 
-    if value == nil then
+    if value == nil or value == json.null then
         return "null"
     end
 
@@ -61,13 +73,21 @@ local function encodeValue(value)
     end
 
     if valueType == "table" then
+        if active[value] then
+            error("Cannot encode circular table as JSON")
+        end
+        if depth >= MAX_DEPTH then
+            error("JSON nesting limit exceeded")
+        end
+        active[value] = true
         local result = {}
 
-        if isArray(value) then
+        if getmetatable(value) ~= objectMarker and isArray(value) then
             for i = 1, #value do
-                result[#result + 1] = encodeValue(value[i])
+                result[#result + 1] = encodeValue(value[i], active, depth + 1)
             end
 
+            active[value] = nil
             return "[" .. table.concat(result, ",") .. "]"
         end
 
@@ -77,9 +97,10 @@ local function encodeValue(value)
             end
 
             result[#result + 1] =
-                '"' .. escapeString(key) .. '":' .. encodeValue(item)
+                '"' .. escapeString(key) .. '":' .. encodeValue(item, active, depth + 1)
         end
 
+        active[value] = nil
         return "{" .. table.concat(result, ",") .. "}"
     end
 
@@ -87,7 +108,7 @@ local function encodeValue(value)
 end
 
 function json.encode(value)
-    return encodeValue(value)
+    return encodeValue(value, {}, 0)
 end
 
 function json.decode(input)
@@ -97,6 +118,7 @@ function json.decode(input)
 
     local position = 1
     local length = #input
+    local depth = 0
 
     local function skipWhitespace()
         while position <= length do
@@ -162,7 +184,30 @@ function json.decode(input)
 
                     local code = tonumber(hex, 16)
 
-                    if code < 0x80 then
+                    if code >= 0xD800 and code <= 0xDBFF then
+                        if input:sub(position + 5, position + 6) ~= "\\u" then
+                            error("Missing low surrogate in JSON string")
+                        end
+                        local lowHex = input:sub(position + 7, position + 10)
+                        if not lowHex:match("^%x%x%x%x$") then
+                            error("Invalid low surrogate in JSON string")
+                        end
+                        local low = tonumber(lowHex, 16)
+                        if low < 0xDC00 or low > 0xDFFF then
+                            error("Invalid low surrogate in JSON string")
+                        end
+                        local point = 0x10000 + (code - 0xD800) * 0x400
+                            + (low - 0xDC00)
+                        result[#result + 1] = string.char(
+                            0xF0 + math.floor(point / 0x40000),
+                            0x80 + math.floor(point / 0x1000) % 0x40,
+                            0x80 + math.floor(point / 0x40) % 0x40,
+                            0x80 + point % 0x40
+                        )
+                        position = position + 6
+                    elseif code >= 0xDC00 and code <= 0xDFFF then
+                        error("Unexpected low surrogate in JSON string")
+                    elseif code < 0x80 then
                         result[#result + 1] = string.char(code)
 
                     elseif code < 0x800 then
@@ -250,7 +295,7 @@ function json.decode(input)
 
         local value = tonumber(number)
 
-        if value == nil then
+        if value == nil or value == math.huge or value == -math.huge then
             error("Invalid JSON number")
         end
 
@@ -258,6 +303,8 @@ function json.decode(input)
     end
 
     local function parseArray()
+        depth = depth + 1
+        if depth > MAX_DEPTH then error("JSON nesting limit exceeded") end
         position = position + 1
 
         local result = {}
@@ -266,6 +313,7 @@ function json.decode(input)
 
         if input:sub(position, position) == "]" then
             position = position + 1
+            depth = depth - 1
             return result
         end
 
@@ -280,6 +328,7 @@ function json.decode(input)
 
             if char == "]" then
                 position = position + 1
+                depth = depth - 1
                 return result
             end
 
@@ -292,14 +341,17 @@ function json.decode(input)
     end
 
     local function parseObject()
+        depth = depth + 1
+        if depth > MAX_DEPTH then error("JSON nesting limit exceeded") end
         position = position + 1
 
-        local result = {}
+        local result = json.object()
 
         skipWhitespace()
 
         if input:sub(position, position) == "}" then
             position = position + 1
+            depth = depth - 1
             return result
         end
 
@@ -330,6 +382,7 @@ function json.decode(input)
 
             if char == "}" then
                 position = position + 1
+                depth = depth - 1
                 return result
             end
 
@@ -377,7 +430,7 @@ function json.decode(input)
         end
 
         if char == "n" then
-            return parseLiteral("null", nil)
+            return parseLiteral("null", json.null)
         end
 
         if char:match("[%d%-]") then

@@ -138,6 +138,19 @@ assert(response.status == 403 and response.body == "blocked")
 response = request("GET", "/normalized")
 assert(response.status == 200 and response.body == "normalized")
 
+response = request("GET", "/users/me")
+assert(response.status == 200 and response.body == "static")
+
+response = request("GET", "/users/a%20b")
+assert(response.status == 200 and response.body == "a b")
+
+response = request("HEAD", "/users/a%20b")
+assert(response.status == 200 and response.body == "")
+assert(tonumber(response.headers["content-length"]) == 3)
+
+response = request("GET", "/users/a+b")
+assert(response.status == 200 and response.body == "a+b")
+
 response = request("GET", "/missing")
 assert(response.status == 404 and response.body == "Cannot GET /missing")
 
@@ -155,6 +168,28 @@ response = request("GET", "/typed")
 assert(response.headers["content-type"] == "text/html; charset=utf-8")
 assert(response.body == "<p>typed response</p>")
 
+response = request("HEAD", "/typed")
+assert(response.status == 200 and response.body == "")
+assert(tonumber(response.headers["content-length"]) == #"<p>typed response</p>")
+
+response = request("HEAD", "/head-only")
+assert(response.status == 202 and response.body == "")
+assert(tonumber(response.headers["content-length"]) == #"hidden")
+
+response = request("POST", "/typed")
+assert(response.status == 405 and response.headers.allow == "GET, HEAD, OPTIONS")
+
+response = request("OPTIONS", "/typed")
+assert(response.status == 204 and response.headers.allow == "GET, HEAD, OPTIONS")
+assert(response.body == "" and response.headers["content-length"] == nil)
+
+response = request("GET", "/not-modified")
+assert(response.status == 304 and response.body == "")
+assert(response.headers["content-length"] == nil)
+
+response = request("GET", "/reset-content")
+assert(response.status == 205 and response.body == "")
+
 response = request("GET", "/redirect")
 assert(response.status == 302 and response.headers.location == "/json")
 
@@ -170,14 +205,69 @@ assert(response.status == 500 and not response.raw:find("Injected: yes", 1, true
 response = request("POST", "/echo", nil, "request body")
 assert(response.status == 201 and response.body == "request body")
 
+local fragmented = connect()
+assert(fragmented:send("POST /echo HTTP/1.1\r\nHost: local"))
+socket.sleep(0.01)
+assert(fragmented:send("host\r\nContent-Length: 11\r\n\r\nhello"))
+socket.sleep(0.01)
+assert(fragmented:send(" world"))
+local fragmentedResponse, fragmentedErr, fragmentedPartial = fragmented:receive("*a")
+fragmented:close()
+fragmentedResponse = fragmentedResponse or fragmentedPartial
+assert(fragmentedResponse and fragmentedResponse:find("\r\n\r\nhello world", 1, true),
+    fragmentedErr)
+
+local largeBody = string.rep("x", 100000)
+response = request("POST", "/echo", nil, largeBody, true)
+assert(response.status == 201 and response.body == largeBody)
+
 response = request("PUT", "/echo", nil, "updated")
 assert(response.status == 202 and response.body == "updated")
 
+response = request("PATCH", "/resource", nil, "patched")
+assert(response.status == 200 and response.body == "patched")
+
 response = request("DELETE", "/resource")
 assert(response.status == 204 and response.body == "")
+assert(response.headers["content-length"] == nil)
 
 response = sendRaw("not an HTTP request\r\n\r\n")
 assert(response.status == 400)
+
+response = sendRaw("GET / HTTP/1.1\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw("GET / HTTP/2.0\r\nHost: a\r\n\r\n")
+assert(response.status == 505)
+
+response = sendRaw("GET example.com HTTP/1.1\r\nHost: a\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw("GET /bad%0dpath HTTP/1.1\r\nHost: a\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw("GET /bad%zz HTTP/1.1\r\nHost: a\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw("GET / HTTP/1.1\r\nHost: a,b\r\n\r\n")
+assert(response.status == 400)
+
+response = sendRaw(
+    "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n"
+        .. "Transfer-Encoding: chunked\r\n\r\nx"
+)
+assert(response.status == 400)
+
+response = sendRaw(
+    "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n\r\n"
+)
+assert(response.status == 417)
+
+response = sendRaw("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+assert(response.status == 200)
 
 response = request("POST", "/echo", { ["Content-Length"] = "nope" }, "")
 assert(response.status == 400)
