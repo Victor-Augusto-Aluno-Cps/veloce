@@ -2,9 +2,7 @@
 
 Veloce is a small HTTP server framework for Lua 5.1+, LuaSocket and Lua Lanes.
 
-Install this release with `luarocks install victor/veloce`. The unqualified
-name `veloce` currently belongs to another LuaRocks uploader and resolves to
-an older release.
+Install the latest release with `luarocks install veloce`.
 
 ## Quick start
 
@@ -82,11 +80,11 @@ For manual requests in VS Code's REST Client, start the example app with
 
 ## Release
 
-The current release is `1.0.4-1`, sourced from the `v1.0.4` Git tag. After
+The current release is `1.0.5-1`, sourced from the `v1.0.5` Git tag. After
 the tag is available on GitHub, publish both release artifacts with:
 
 ```sh
-luarocks upload veloce-1.0.4-1.rockspec veloce-1.0.4-1.src.rock
+luarocks upload veloce-1.0.5-1.rockspec veloce-1.0.5-1.src.rock
 ```
 
 The source rock contains the exact tagged source tree and can be installed
