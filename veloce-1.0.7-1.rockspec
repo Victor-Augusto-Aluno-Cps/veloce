@@ -1,9 +1,9 @@
 package = "veloce"
-version = "1.0.6-1"
+version = "1.0.7-1"
 
 source = {
     url = "git+https://github.com/Victor-Augusto-Aluno-Cps/veloce.git",
-    tag = "v1.0.6"
+    tag = "v1.0.7"
 }
 
 description = {
@@ -20,7 +20,8 @@ configurable pool of Lua Lanes workers.
 dependencies = {
     "lua >= 5.1",
     "luasocket >= 3.0",
-    "lanes >= 3.16"
+    "lanes >= 3.16",
+    "luafilesystem >= 1.8"
 }
 
 build = {
@@ -33,6 +34,7 @@ build = {
         ["veloce.core.server"] = "veloce/core/server.lua",
         ["veloce.utils.json"] = "veloce/utils/json.lua",
         ["veloce.utils.path"] = "veloce/utils/path.lua",
+        ["veloce.utils.files"] = "veloce/utils/files.lua",
         ["veloce.utils.status"] = "veloce/utils/status.lua"
     }
 }

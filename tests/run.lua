@@ -5,6 +5,12 @@ local path = require("veloce.utils.path")
 local status = require("veloce.utils.status")
 local middleware = require("veloce.core.functions")
 local App = require("veloce")
+local lfs = require("lfs")
+-- Generate adversarial symlink fixtures at test time, not inside source rocks.
+for name, target in pairs({ ["escape.html"] = "../page.HTML", ["escape-dir"] = ".." }) do
+    local file = "tests/fixtures/public/" .. name
+    if not lfs.symlinkattributes(file) then assert(lfs.link(target, file, true)) end
+end
 
 local function assertFails(callback, message)
     local ok = pcall(callback)
@@ -47,6 +53,20 @@ assert(#app._workerRequires == 3)
 assertFails(function() app.workerRequires("") end, "worker module cannot be empty")
 assertFails(function() app.use("not a function") end, "middleware must be callable")
 local handler = function() end
+local grouped = App()
+local group = grouped:group("/prefix")
+assert(group:get({ "/one", "/two" }, handler) == group)
+assert(path.findRoute(grouped, { method = "GET", path = "/prefix/one" }))
+assert(group:group("/nested"):post("/item/:id", handler))
+assert(path.findRoute(grouped, { method = "POST", path = "/prefix/nested/item/42" }))
+assertFails(function() group:use(handler, false) end)
+assert(#group._middlewares == 0)
+assertFails(function() grouped:stop(-1) end)
+assert(grouped:stop() == false)
+assertFails(function() grouped:static("/bad", "tests/fixtures/public", { index = "../secret" }) end)
+assertFails(function() grouped:static("/bad", "tests/fixtures/public", { maxSize = -1 }) end)
+assertFails(function() grouped:static("/bad", "tests/fixtures/public", { etag = "yes" }) end)
+assert(#grouped._staticMounts == 0)
 local simple = App({ workers = 2, workerRequires = { "socket" } })
 assert(simple._workers == 2 and #simple._workerRequires == 2)
 assert(simple:use(handler) == simple)

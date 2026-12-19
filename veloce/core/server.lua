@@ -1,5 +1,6 @@
 local lanesModule = require("lanes")
 local lanes = lanesModule.gen and lanesModule or lanesModule.configure()
+local CANCEL_ERROR = lanes.cancel_error
 local functions_ = require("veloce.core.functions")
 local path_ = require("veloce.utils.path")
 local status_ = require("veloce.utils.status")
@@ -29,11 +30,24 @@ local MAX_ACCEPTS_PER_TICK = 64
 local CLIENT_TIMEOUT = 30
 local HEADER_TIMEOUT = 10
 local READ_SIZE = 8192
+local FILE_CHUNK_SIZE = 65536
+local MAX_REQUESTS_PER_CONNECTION = 100
+local KEEP_ALIVE_TIMEOUT = 10
 local WORKER_WAKE_SIGNAL = "w"
 local METHOD_ORDER = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" }
 
-local function newResponse(method, requestHeaders)
+local function hasToken(value, wanted)
+    for token in (value or ""):lower():gmatch("[^,]+") do
+        if token:match("^%s*(.-)%s*$") == wanted then return true end
+    end
+    return false
+end
+
+local function newResponse(method, requestHeaders, keepAlive)
     local fileLength
+    local filePathToSend
+    local fileRoot
+    local fileRelative
     local res = {
         statuscode = 200,
         headers = {},
@@ -83,9 +97,22 @@ local function newResponse(method, requestHeaders)
             error("As opções de sendFile precisam ser uma tabela")
         end
         for name in pairs(options) do
-            if name ~= "download" and name ~= "maxSize" and name ~= "cacheControl" then
+            if name ~= "download" and name ~= "maxSize" and name ~= "cacheControl"
+                and name ~= "etag" and name ~= "root" then
                 error("Opção de sendFile desconhecida: " .. tostring(name))
             end
+        end
+        if options.etag ~= nil and type(options.etag) ~= "boolean" then
+            error("etag precisa ser um booleano")
+        end
+        if options.root ~= nil then
+            local files = require("veloce.utils.files")
+            fileRoot = files.root(options.root)
+            fileRelative = filePath
+            local resolved, attrs = files.resolve(fileRoot, fileRelative)
+            if not resolved then return res.status(attrs).send(attrs == 403 and "Forbidden" or "Not Found") end
+            if attrs.mode ~= "file" then return res.status(404).send("Not Found") end
+            filePath = resolved
         end
         if options.maxSize ~= nil and (type(options.maxSize) ~= "number"
             or options.maxSize < 0 or options.maxSize % 1 ~= 0
@@ -120,22 +147,24 @@ local function newResponse(method, requestHeaders)
             file:close()
             return res.status(413).send("Content Too Large")
         end
-        local body
-        if method == "HEAD" then
-            body = ""
-        elseif options.maxSize then
-            body = file:read(math.min(size + 1, options.maxSize + 1))
-        else
-            body = file:read("*a")
+        local etag
+        if method == "GET" and res.statuscode == 200 and options.etag ~= false then
+            local first, second, remaining = 1, 0, size
+            while remaining > 0 do
+                local chunk = file:read(math.min(FILE_CHUNK_SIZE, remaining))
+                if not chunk or #chunk == 0 then
+                    file:close()
+                    return res.status(500).send("Internal Server Error")
+                end
+                remaining = remaining - #chunk
+                for index = 1, #chunk do
+                    first = (first + chunk:byte(index)) % 65521
+                    second = (second + first) % 65521
+                end
+            end
+            etag = ('W/"%x-%x-%x"'):format(size, second, first)
         end
         file:close()
-        if size == 0 and body == nil then body = "" end
-        if not body then
-            return res.status(500).send("Internal Server Error")
-        end
-        if options.maxSize and #body > options.maxSize then
-            return res.status(413).send("Content Too Large")
-        end
 
         local extension = filePath:match("%.([^./\\]+)$")
         res.headers["content-type"] = res.headers["content-type"]
@@ -152,14 +181,7 @@ local function newResponse(method, requestHeaders)
                 :gsub('"', "_")
             res.headers["content-disposition"] = 'attachment; filename="' .. name .. '"'
         end
-        if method == "GET" and res.statuscode == 200 then
-            -- Weak content validator: portable across Lua 5.1+ without bit libraries.
-            local first, second = 1, 0
-            for index = 1, #body do
-                first = (first + body:byte(index)) % 65521
-                second = (second + first) % 65521
-            end
-            local etag = ('W/"%x-%x-%x"'):format(#body, second, first)
+        if etag then
             res.headers.etag = etag
             local condition = requestHeaders and requestHeaders["if-none-match"]
             if condition then
@@ -171,8 +193,9 @@ local function newResponse(method, requestHeaders)
                 end
             end
         end
-        if method == "HEAD" then fileLength = size end
-        return res.send(body)
+        fileLength = size
+        filePathToSend = filePath
+        return res.send("")
     end
 
     function res.send(body)
@@ -188,12 +211,18 @@ local function newResponse(method, requestHeaders)
             body = ""
             res.headers["content-type"] = nil
             res.headers["content-length"] = nil
+            if res.statuscode == 205 then res.headers["content-length"] = 0 end
         else
             res.headers["content-type"] =
                 res.headers["content-type"] or "text/plain; charset=utf-8"
             res.headers["content-length"] = fileLength or #body
         end
-        res.headers.connection = "close"
+        res.keepAlive = keepAlive and res.statuscode >= 200
+            and not hasToken(res.headers.connection, "close") or false
+        res.headers.connection = res.keepAlive and "keep-alive" or "close"
+        if res.keepAlive then
+            res.headers["keep-alive"] = "timeout=" .. KEEP_ALIVE_TIMEOUT
+        end
 
         local statusMessage = status_.code(res.statuscode) or "Unknown Status"
         local response = {
@@ -225,6 +254,10 @@ local function newResponse(method, requestHeaders)
         response[#response + 1] = "\r\n"
         response[#response + 1] = method == "HEAD" and "" or body
         res.output = table.concat(response)
+        if filePathToSend and not noBody and method ~= "HEAD" then
+            res.output = { headers = res.output, path = filePathToSend, size = fileLength,
+                root = fileRoot, relative = fileRelative }
+        end
         res.finished = true
 
         return res
@@ -357,6 +390,7 @@ local function prepareRequest(client, state)
             return nil
         end
         body = buffer:sub(head.bodyStart, head.bodyStart + head.contentLength - 1)
+        state.remainder = buffer:sub(head.bodyStart + head.contentLength)
     end
 
     -- Release receive buffers before copying the request into a worker.
@@ -372,6 +406,10 @@ local function prepareRequest(client, state)
         body = body,
         ip = client:getpeername()
     }
+    state.requests = (state.requests or 0) + 1
+    req._keepAlive = state.requests < MAX_REQUESTS_PER_CONNECTION
+        and not hasToken(head.headers.connection, "close")
+        and (head.version == "HTTP/1.1" or hasToken(head.headers.connection, "keep-alive"))
 
     local routePath, queryString = req.path:match("^([^?]*)%?(.*)$")
     if routePath then
@@ -393,7 +431,7 @@ local function processRequest(app, req)
         return req.headers[name:lower()]
     end
 
-    local res = newResponse(req.method, req.headers)
+    local res = newResponse(req.method, req.headers, req._keepAlive)
     local route = path_.findRoute(app, req)
     if not route and req.method == "HEAD" then
         local getRequest = { method = "GET", path = req.path, _normalized = true }
@@ -401,6 +439,15 @@ local function processRequest(app, req)
         req.params = getRequest.params or {}
     end
 
+    if not route then
+        for _, mount in ipairs(app._staticMounts or {}) do
+            if mount.prefix == "/" or req.path == mount.prefix
+                or req.path:sub(1, #mount.prefix + 1) == mount.prefix .. "/" then
+                route = mount
+                break
+            end
+        end
+    end
     if not route then
         local allowed = {}
         for _, method in ipairs(METHOD_ORDER) do
@@ -428,7 +475,7 @@ local function processRequest(app, req)
         functions_.exe(route.stack, req, res)
     end
 
-    return res.output
+    return res.output, res.keepAlive
 end
 
 local function workerLoop(linda, app, wakeHost, wakePort)
@@ -439,6 +486,9 @@ local function workerLoop(linda, app, wakeHost, wakePort)
         return nil
     end
     wakeSender:settimeout(0)
+    if set_finalizer then
+        set_finalizer(function() pcall(wakeSender.close, wakeSender) end)
+    end
 
     local connected, connectErr = wakeSender:setpeername(wakeHost, wakePort)
     if not connected then
@@ -458,15 +508,18 @@ local function workerLoop(linda, app, wakeHost, wakePort)
 
         local requestId = job._requestId
         job._requestId = nil
-        local ok, output = pcall(processRequest, app, job)
+        local ok, output, keepAlive = pcall(processRequest, app, job)
         if not ok then
+            if output == CANCEL_ERROR then error(output, 0) end
             io.stderr:write("Veloce worker error:\n", tostring(output), "\n")
             output = INTERNAL_ERROR
+            keepAlive = false
         end
 
         local sent, sendErr = linda:send("results", {
             id = requestId,
-            output = output
+            output = output,
+            keepAlive = keepAlive
         })
         if not sent then
             wakeSender:close()
@@ -486,6 +539,14 @@ local function workerLoop(linda, app, wakeHost, wakePort)
 end
 
 local function listen(app, port, ...)
+    if app._lifecycle.control then error("A aplicação já está em execução") end
+    for _, worker in ipairs(app._lifecycle.workers or {}) do
+        local status = worker.status
+        if status ~= "done" and status ~= "error" and status ~= "cancelled" then
+            error("Ainda há workers encerrando chamadas nativas da execução anterior")
+        end
+    end
+    app._lifecycle.workers = nil
     local args = { ... }
     local host
 
@@ -507,10 +568,40 @@ local function listen(app, port, ...)
             for _, handler in ipairs(app._middlewares) do
                 stack[#stack + 1] = handler
             end
+            for _, group in ipairs(route.groups or {}) do
+                for _, handler in ipairs(group) do stack[#stack + 1] = handler end
+            end
             for _, handler in ipairs(route.funcs) do
                 stack[#stack + 1] = handler
             end
             route.stack = stack
+        end
+    end
+
+    for _, mount in ipairs(app._staticMounts) do
+        mount.stack = {}
+        for _, handler in ipairs(app._middlewares) do mount.stack[#mount.stack + 1] = handler end
+        for _, group in ipairs(mount.groups or {}) do
+            for _, handler in ipairs(group) do mount.stack[#mount.stack + 1] = handler end
+        end
+        -- Capture only immutable configuration, not the mount's stack itself.
+        local prefix, root, index, options = mount.prefix, mount.root, mount.index, mount.options
+        mount.stack[#mount.stack + 1] = function(req, res)
+            if req.method ~= "GET" and req.method ~= "HEAD" then
+                res.headers.allow = "GET, HEAD, OPTIONS"
+                return res.status(req.method == "OPTIONS" and 204 or 405).send("")
+            end
+            local relative = prefix == "/" and req.path:sub(2) or req.path:sub(#prefix + 1):gsub("^/", "")
+            relative = relative:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+            local files = require("veloce.utils.files")
+            local resolved, attrs = files.resolve(root, relative)
+            if not resolved then return res.status(attrs).send(attrs == 403 and "Forbidden" or "Not Found") end
+            if attrs.mode == "directory" then
+                if not index then return res.status(404).send("Not Found") end
+                relative = (relative == "" and "" or relative .. "/") .. index
+            end
+            return res.sendFile(relative, { root = root, maxSize = options.maxSize,
+                cacheControl = options.cacheControl, etag = options.etag })
         end
     end
 
@@ -555,6 +646,9 @@ local function listen(app, port, ...)
     local linda = lanes.linda("veloce-http")
     linda:limit("jobs", MAX_CLIENTS)
     linda:limit("results", MAX_CLIENTS)
+    linda:limit("shutdown", 1)
+    app._lifecycle.control = linda
+    app._lifecycle.host, app._lifecycle.port = wakeHost, wakePort
 
     local workerGenerator = lanes.gen(
         "*",
@@ -563,7 +657,8 @@ local function listen(app, port, ...)
     )
     local workerApp = {
         _routeLookup = app._routeLookup,
-        _dynamicRoutes = app._dynamicRoutes
+        _dynamicRoutes = app._dynamicRoutes,
+        _staticMounts = app._staticMounts
     }
     local workers = {}
     for index = 1, app._workers do
@@ -571,6 +666,7 @@ local function listen(app, port, ...)
             workerGenerator, linda, workerApp, wakeHost, wakePort
         )
         if not ok then
+            app._lifecycle.control = nil
             for _ = 1, #workers do
                 linda:send("stop", true)
             end
@@ -587,6 +683,7 @@ local function listen(app, port, ...)
             10, "ready", "startupErrors"
         )
         if key ~= "ready" then
+            app._lifecycle.control = nil
             for _ = 1, #workers do
                 linda:send("stop", true)
             end
@@ -604,6 +701,7 @@ local function listen(app, port, ...)
     local clientCount = 0
     local requestClients = {}
     local nextRequestId = 0
+    local shutdownDeadline
 
     local function closeClient(client)
         local state = clients[client]
@@ -611,6 +709,7 @@ local function listen(app, port, ...)
         if state.requestId then
             requestClients[state.requestId] = nil
         end
+        if state.file then state.file:close() end
         clients[client] = nil
         clientCount = clientCount - 1
         client:close()
@@ -621,7 +720,8 @@ local function listen(app, port, ...)
             closeClient(client)
         end
         wakeReceiver:close()
-        server:close()
+        if server then server:close() end
+        app._lifecycle.control = nil
 
         for _ = 1, #workers do
             local stopped, stopErr = linda:send("stop", true)
@@ -635,6 +735,72 @@ local function listen(app, port, ...)
         end
 
         error(message, 0)
+    end
+
+    local function consumeInput(ready, state, chunk)
+        if state.bodyChunks then
+            local remaining = state.head.contentLength - state.bodySize
+            if #chunk > remaining then
+                state.remainder = chunk:sub(remaining + 1)
+                chunk = chunk:sub(1, remaining)
+            end
+            state.bodyChunks[#state.bodyChunks + 1] = chunk
+            state.bodySize = state.bodySize + #chunk
+        else
+            state.input = state.input .. chunk
+        end
+        local ok, requestOrErrorCode, errorCode, errorMessage = pcall(
+            prepareRequest, ready, state
+        )
+
+        if not ok then
+            state.input = nil
+            state.head = nil
+            state.bodyChunks = nil
+            state.bodySize = nil
+            io.stderr:write(
+                "Veloce request processing error:\n",
+                tostring(requestOrErrorCode),
+                "\n"
+            )
+            state.output = INTERNAL_ERROR
+            state.offset = 1
+            state.deadline = socket.gettime() + CLIENT_TIMEOUT
+        elseif requestOrErrorCode then
+            nextRequestId = nextRequestId + 1
+            local requestId = nextRequestId
+            requestOrErrorCode._requestId = requestId
+            local queued = linda:send(0, "jobs", requestOrErrorCode)
+
+            if queued then
+                requestClients[requestId] = ready
+                state.pending = true
+                state.requestId = requestId
+                state.input = nil
+                state.head = nil
+                state.bodyChunks = nil
+                state.bodySize = nil
+                state.deadline = socket.gettime() + CLIENT_TIMEOUT
+            else
+                state.input = nil
+                state.head = nil
+                state.bodyChunks = nil
+                state.bodySize = nil
+                state.output = SERVER_BUSY
+                state.offset = 1
+                state.deadline = socket.gettime() + CLIENT_TIMEOUT
+            end
+        elseif errorCode then
+            state.input = nil
+            state.head = nil
+            state.bodyChunks = nil
+            state.bodySize = nil
+            local res = newResponse()
+            res.status(errorCode).send(errorMessage)
+            state.output = res.output
+            state.offset = 1
+            state.deadline = socket.gettime() + CLIENT_TIMEOUT
+        end
     end
 
     local function collectResults()
@@ -656,6 +822,25 @@ local function listen(app, port, ...)
                         state.pending = nil
                         state.requestId = nil
                         state.output = result.output
+                        state.keepAlive = result.keepAlive and not shutdownDeadline
+                        if type(state.output) == "table" then
+                            local descriptor = state.output
+                            local safePath = descriptor.path
+                            if descriptor.root then
+                                safePath = require("veloce.utils.files").resolve(descriptor.root, descriptor.relative)
+                            end
+                            local file = safePath and io.open(safePath, "rb")
+                            local size = file and file:seek("end")
+                            if not file or size ~= descriptor.size or not file:seek("set", 0) then
+                                if file then file:close() end
+                                state.output = INTERNAL_ERROR
+                                state.keepAlive = false
+                            else
+                                state.file = file
+                                state.fileRemaining = size
+                                state.output = descriptor.headers
+                            end
+                        end
                         state.offset = 1
                         state.deadline = now + CLIENT_TIMEOUT
                     end
@@ -687,9 +872,26 @@ local function listen(app, port, ...)
     end
 
     while true do
+        local shutdownKey, grace = linda:receive(0, "shutdown")
+        if shutdownKey == "shutdown" and not shutdownDeadline then
+            shutdownDeadline = socket.gettime() + grace
+            server:close()
+            server = nil
+            for client, state in pairs(clients) do
+                state.keepAlive = false
+                if not state.pending and not state.output then closeClient(client) end
+            end
+        end
+        if shutdownDeadline then
+            if socket.gettime() >= shutdownDeadline then
+                for client in pairs(clients) do closeClient(client) end
+            end
+            if clientCount == 0 then break end
+        end
         collectResults()
 
-        local readable = { server }
+        local readable = {}
+        if server then readable[#readable + 1] = server end
         local writable = {}
 
         readable[#readable + 1] = wakeReceiver
@@ -708,6 +910,10 @@ local function listen(app, port, ...)
             if selectTimeout == nil or untilTimeout < selectTimeout then
                 selectTimeout = math.max(0, untilTimeout)
             end
+        end
+        if shutdownDeadline then
+            selectTimeout = math.min(selectTimeout or math.huge,
+                math.max(0, shutdownDeadline - socket.gettime()))
         end
 
         local readyRead, readyWrite, selectErr =
@@ -754,68 +960,7 @@ local function listen(app, port, ...)
                         local chunk = data or partial
 
                         if chunk and #chunk > 0 then
-                            if state.bodyChunks then
-                                local remaining = state.head.contentLength - state.bodySize
-                                if #chunk > remaining then
-                                    chunk = chunk:sub(1, remaining)
-                                end
-                                state.bodyChunks[#state.bodyChunks + 1] = chunk
-                                state.bodySize = state.bodySize + #chunk
-                            else
-                                state.input = state.input .. chunk
-                            end
-                            local ok, requestOrErrorCode, errorCode, errorMessage = pcall(
-                                prepareRequest, ready, state
-                            )
-
-                            if not ok then
-                                state.input = nil
-                                state.head = nil
-                                state.bodyChunks = nil
-                                state.bodySize = nil
-                                io.stderr:write(
-                                    "Veloce request processing error:\n",
-                                    tostring(requestOrErrorCode),
-                                    "\n"
-                                )
-                                state.output = INTERNAL_ERROR
-                                state.offset = 1
-                                state.deadline = socket.gettime() + CLIENT_TIMEOUT
-                            elseif requestOrErrorCode then
-                                nextRequestId = nextRequestId + 1
-                                local requestId = nextRequestId
-                                requestOrErrorCode._requestId = requestId
-                                local queued = linda:send(0, "jobs", requestOrErrorCode)
-
-                                if queued then
-                                    requestClients[requestId] = ready
-                                    state.pending = true
-                                    state.requestId = requestId
-                                    state.input = nil
-                                    state.head = nil
-                                    state.bodyChunks = nil
-                                    state.bodySize = nil
-                                    state.deadline = socket.gettime() + CLIENT_TIMEOUT
-                                else
-                                    state.input = nil
-                                    state.head = nil
-                                    state.bodyChunks = nil
-                                    state.bodySize = nil
-                                    state.output = SERVER_BUSY
-                                    state.offset = 1
-                                    state.deadline = socket.gettime() + CLIENT_TIMEOUT
-                                end
-                            elseif errorCode then
-                                state.input = nil
-                                state.head = nil
-                                state.bodyChunks = nil
-                                state.bodySize = nil
-                                local res = newResponse()
-                                res.status(errorCode).send(errorMessage)
-                                state.output = res.output
-                                state.offset = 1
-                                state.deadline = socket.gettime() + CLIENT_TIMEOUT
-                            end
+                            consumeInput(ready, state, chunk)
                         elseif receiveErr ~= "timeout" then
                             closeClient(ready)
                         end
@@ -838,7 +983,36 @@ local function listen(app, port, ...)
                     end
 
                     if state.offset > #state.output then
-                        closeClient(client)
+                        if state.file and state.fileRemaining > 0 then
+                            local chunk = state.file:read(math.min(FILE_CHUNK_SIZE, state.fileRemaining))
+                            if not chunk or #chunk == 0 then
+                                closeClient(client)
+                            else
+                                state.fileRemaining = state.fileRemaining - #chunk
+                                state.output = chunk
+                                state.offset = 1
+                            end
+                        else
+                            if state.file then
+                                state.file:close()
+                                state.file = nil
+                                state.fileRemaining = nil
+                            end
+                            if state.keepAlive and not shutdownDeadline then
+                                state.keepAlive = nil
+                                state.output = nil
+                                state.offset = nil
+                                state.input = ""
+                                state.deadline = socket.gettime() + KEEP_ALIVE_TIMEOUT
+                                local buffered = state.remainder
+                                state.remainder = nil
+                                if buffered and #buffered > 0 then
+                                    consumeInput(client, state, buffered)
+                                end
+                            else
+                                closeClient(client)
+                            end
+                        end
                     elseif sendErr and sendErr ~= "timeout" then
                         closeClient(client)
                     end
@@ -854,6 +1028,22 @@ local function listen(app, port, ...)
             end
         end
     end
+    -- Never force-kill OS threads: native calls may need to return before
+    -- cooperative cancellation can take effect.
+    linda:set("jobs")
+    for _ = 1, #workers do linda:send(0, "stop", true) end
+    local pendingWorkers = 0
+    for _, worker in ipairs(workers) do
+        worker:join(0.01)
+        if worker.status ~= "done" and worker.status ~= "error" and worker.status ~= "cancelled" then
+            worker:cancel("count", 1000, 0)
+            pendingWorkers = pendingWorkers + 1
+        end
+    end
+    wakeReceiver:close()
+    app._lifecycle.control = nil
+    app._lifecycle.workers = pendingWorkers > 0 and workers or nil
+    return true, pendingWorkers
 end
 
 return listen

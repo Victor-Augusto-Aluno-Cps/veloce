@@ -29,6 +29,9 @@ local function connect()
 end
 
 local function sendRaw(raw, quiet)
+    if not raw:lower():find("connection:", 1, true) then
+        raw = raw:gsub("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+    end
     local start = socket.gettime()
     local client = connect()
     local sent, err, partial = client:send(raw)
@@ -112,9 +115,123 @@ local function request(method, path, headers, body, quiet)
     )
 end
 
+local function readPersistent(client, headOnly)
+    local line = assert(client:receive("*l"))
+    local status = assert(tonumber(line:match("^HTTP/1%.1 (%d%d%d)")))
+    local headers = {}
+    while true do
+        local header = assert(client:receive("*l"))
+        if header == "" then break end
+        local name, value = header:match("^([^:]+):%s*(.*)$")
+        headers[name:lower()] = value
+    end
+    local body = ""
+    if not headOnly and status ~= 204 and status ~= 304 then
+        local size = assert(tonumber(headers["content-length"]), "persistent response needs framing")
+        if size > 0 then body = assert(client:receive(size)) end
+    end
+    return { status = status, headers = headers, body = body }
+end
+
+local persistent = connect()
+for index = 1, 100 do
+    assert(persistent:send("GET /fast?id=" .. index .. " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    local reply = readPersistent(persistent)
+    assert(reply.status == 200 and reply.body == tostring(index))
+    assert(reply.headers.connection == (index == 100 and "close" or "keep-alive"))
+end
+local _, capError = persistent:receive(1)
+assert(capError == "closed", "keep-alive request cap must close the connection")
+persistent:close()
+
+local pipeline = connect()
+assert(pipeline:send("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\na"))
+socket.sleep(0.02)
+assert(pipeline:send("bcdeGET /fast?id=next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+assert(readPersistent(pipeline).body == "abcde")
+assert(readPersistent(pipeline).body == "next")
+pipeline:close()
+
+local reused = connect()
+assert(reused:send("HEAD /file-auto-type HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    .. "GET /file-binary HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    .. "GET /reset-content HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    .. "GET /fast?id=last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+assert(readPersistent(reused, true).status == 200)
+assert(readPersistent(reused).body == "binary\0\255\r\n")
+assert(readPersistent(reused).status == 205)
+assert(readPersistent(reused).body == "last")
+reused:close()
+
+local legacy = connect()
+assert(legacy:send("GET /fast?id=legacy HTTP/1.0\r\n\r\n"))
+assert(readPersistent(legacy).headers.connection == "close")
+legacy:close()
+legacy = connect()
+assert(legacy:send("GET /fast?id=one HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"))
+assert(readPersistent(legacy).headers.connection == "keep-alive")
+assert(legacy:send("GET /fast?id=two HTTP/1.0\r\nConnection: keep-alive, CLOSE\r\n\r\n"))
+assert(readPersistent(legacy).headers.connection == "close")
+legacy:close()
+
+local streamPath = os.tmpname()
+local streamFile = assert(io.open(streamPath, "wb"))
+local streamChunk = string.rep("stream\0\255", 8192)
+for _ = 1, 64 do assert(streamFile:write(streamChunk)) end
+streamFile:close()
+local streaming = connect()
+assert(streaming:send("GET /stream-test?path=" .. streamPath .. " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+local streamed = readPersistent(streaming)
+assert(streamed.status == 200 and #streamed.body == #streamChunk * 64)
+for index = 1, 64 do
+    assert(streamed.body:sub((index - 1) * #streamChunk + 1, index * #streamChunk) == streamChunk)
+end
+assert(streaming:send("GET /fast?id=after-file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+assert(readPersistent(streaming).body == "after-file")
+streaming:close()
+for _ = 1, 8 do
+    local aborted = connect()
+    assert(aborted:send("GET /stream-test?path=" .. streamPath .. " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    assert(aborted:receive("*l"))
+    aborted:close()
+end
+os.remove(streamPath)
+assert(request("GET", "/fast?id=alive").body == "alive")
+if workerCount == 1 then
+    local idle = connect()
+    assert(idle:send("GET /fast?id=idle HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    assert(readPersistent(idle).body == "idle")
+    idle:settimeout(12)
+    local _, idleError = idle:receive(1)
+    assert(idleError == "closed", "idle keep-alive connection must expire")
+    idle:close()
+end
+
 local response = request("GET", "/")
 assert(response.status == 200 and json.decode(response.body).ok)
 assert(response.headers["x-powered-by"] == "veloce-test")
+for _, alias in ipairs({ "/api/v1/users/42", "/api/v1/people/42" }) do
+    local groupResponse = request("GET", alias)
+    local groupBody = json.decode(groupResponse.body)
+    assert(groupBody.id == "42" and groupBody.trace == "first,second,api,v1")
+end
+assert(request("GET", "/public").body == "<h1>Public Veloce</h1>\n")
+local css = request("GET", "/public/nested/style.css")
+assert(css.status == 200 and css.headers["content-type"] == "text/css; charset=utf-8")
+assert(request("GET", "/api/docs").body == "<h1>Public Veloce</h1>\n")
+assert(request("GET", "/no-index").status == 404)
+assert(request("GET", "/private/index.html").body == "private")
+assert(request("GET", "/private/index.html", { ["X-Access"] = "ok" }).status == 200)
+assert(request("HEAD", "/public/index.html").body == "")
+assert(request("GET", "/public/explicit").body == "explicit route")
+assert(request("GET", "/publicity/index.html").status == 404)
+assert(request("GET", "/public/missing.txt").status == 404)
+assert(request("POST", "/public/index.html").status == 405)
+assert(request("OPTIONS", "/public/index.html").status == 204)
+for _, attack in ipairs({ "../page.HTML", "%2e%2e/page.HTML", "%2e%2e%2fpage.HTML",
+    ".secret", "%2esecret", "nested%5c..%5c.secret", "escape.html", "escape-dir/page.HTML" }) do
+    assert(request("GET", "/public/" .. attack).status == 403, "public path must be blocked: " .. attack)
+end
 local falseResponse = request("GET", "/false-body")
 assert(falseResponse.status == 200 and falseResponse.body == "false")
 local finishedResponse = request("GET", "/finished-response")
@@ -251,7 +368,7 @@ assert(response.status == 201 and response.body == "request body")
 local fragmented = connect()
 assert(fragmented:send("POST /echo HTTP/1.1\r\nHost: local"))
 socket.sleep(0.01)
-assert(fragmented:send("host\r\nContent-Length: 11\r\n\r\nhello"))
+assert(fragmented:send("host\r\nConnection: close\r\nContent-Length: 11\r\n\r\nhello"))
 socket.sleep(0.01)
 assert(fragmented:send(" world"))
 local fragmentedResponse, fragmentedErr, fragmentedPartial = fragmented:receive("*a")
@@ -262,7 +379,7 @@ assert(fragmentedResponse and fragmentedResponse:find("\r\n\r\nhello world", 1, 
 
 local largeBody = string.rep("x", 100000)
 local bounded = connect()
-assert(bounded:send("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\na"))
+assert(bounded:send("POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 5\r\n\r\na"))
 socket.sleep(0.02)
 assert(bounded:send("bcdeEXTRA-BYTES"))
 local boundedFull, _, boundedPartial = bounded:receive("*a")
@@ -325,25 +442,25 @@ response = request("POST", "/echo", { ["Content-Length"] = "nope" }, "")
 assert(response.status == 400)
 
 response = sendRaw(
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         .. "Content-Length: 1\r\nContent-Length: 1\r\n\r\nx"
 )
 assert(response.status == 400)
 
 response = sendRaw(
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         .. "Transfer-Encoding: chunked\r\n\r\n"
 )
 assert(response.status == 501)
 
 response = sendRaw(
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         .. "Content-Length: 1048577\r\n\r\n"
 )
 assert(response.status == 413)
 
 response = sendRaw(
-    "GET / HTTP/1.1\r\nHost: localhost\r\nX-Large: "
+    "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Large: "
         .. string.rep("a", 17000)
         .. "\r\n\r\n"
 )
@@ -358,7 +475,7 @@ local burstWorker = lanes.gen(
         client:settimeout(5)
         assert(client:connect(targetHost, targetPort))
         assert(client:send(
-            "GET " .. requestPath .. " HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET " .. requestPath .. " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         ))
         local rawResponse, err, partial = client:receive("*a")
         client:close()
@@ -388,7 +505,7 @@ end
 
 local abandonedClient = connect()
 assert(abandonedClient:send(
-    "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 ))
 abandonedClient:close()
 socket.sleep(0.3)
@@ -405,7 +522,7 @@ local clientWorker = lanes.gen(
         client:settimeout(5)
         assert(client:connect(targetHost, targetPort))
         assert(client:send(
-            "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         ))
         local response, err, partial = client:receive("*a")
         client:close()

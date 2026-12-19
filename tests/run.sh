@@ -40,4 +40,5 @@ for workers in 1 4 8; do
     printf 'Integration tests passed with %s worker(s).\n' "$workers"
 done
 
+python3 tests/shutdown.py
 printf '%s\n' "All Veloce tests passed."

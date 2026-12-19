@@ -26,6 +26,26 @@ app.get("/", function(req, res)
     res.json({ ok = true, trace = req.trace })
 end)
 
+local api = app:group("/api", function(req, res, next)
+    req.groupTrace = "api"
+    next()
+end)
+local v1 = api:group("/v1", function(req, res, next)
+    req.groupTrace = req.groupTrace .. ",v1"
+    next()
+end)
+v1:get({ "/users/:id", "/people/:id" }, function(req, res)
+    res.json({ id = req.params.id, trace = req.trace .. "," .. req.groupTrace })
+end)
+app:static("/public", "tests/fixtures/public", { etag = false })
+api:static("/docs", "tests/fixtures/public", { etag = false })
+app:static("/no-index", "tests/fixtures/public", { index = false })
+app:group("/private", function(req, res, next)
+    if req.get("x-access") ~= "ok" then return res.status(403).send("private") end
+    next()
+end):static("/", "tests/fixtures/public", { etag = false })
+app:get("/public/explicit", function(req, res) res.send("explicit route") end)
+
 app.get("/json", function(req, res)
     res.json({ ok = true, count = 3, values = { 1, 2, 3 } })
 end)
@@ -94,12 +114,12 @@ app.get("/file-missing", function(req, res)
 end)
 
 app.get("/file-binary", function(req, res)
-    local name = os.tmpname()
-    local file = assert(io.open(name, "wb"))
-    file:write("binary\0\255\r\n")
-    file:close()
-    res.sendFile(name)
-    os.remove(name)
+    res.sendFile("tests/fixtures/payload.bin")
+end)
+
+-- Test-only endpoint; production applications must use trusted file paths.
+app.get("/stream-test", function(req, res)
+    res.sendFile(req.query.path, { etag = false })
 end)
 
 app.get("/file-html", function(req, res)

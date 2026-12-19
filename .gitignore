@@ -1,1 +1,3 @@
 *.src.rock
+/tests/fixtures/public/escape.html
+/tests/fixtures/public/escape-dir

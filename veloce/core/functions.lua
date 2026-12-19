@@ -32,6 +32,7 @@ function functions.exe(stack, req, res)
         )
 
         if not ok then
+            if type(err) == "userdata" then error(err, 0) end
             ended = true
 
             io.stderr:write("Veloce handler error:\n", tostring(err), "\n")
