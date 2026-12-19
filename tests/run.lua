@@ -47,6 +47,45 @@ assert(#app._workerRequires == 3)
 assertFails(function() app.workerRequires("") end, "worker module cannot be empty")
 assertFails(function() app.use("not a function") end, "middleware must be callable")
 local handler = function() end
+local simple = App({ workers = 2, workerRequires = { "socket" } })
+assert(simple._workers == 2 and #simple._workerRequires == 2)
+assert(simple:use(handler) == simple)
+assert(simple:get("/simple", handler):post("/simple", handler) == simple)
+assert(simple.get("/dot", handler) == simple)
+assert(simple:workers(3):workerRequires("socket") == simple)
+assert(simple._workers == 3)
+assert(path.findRoute(simple, { method = "GET", path = "/simple" }))
+assert(path.findRoute(simple, { method = "POST", path = "/simple" }))
+assertFails(function() App("invalid") end)
+assertFails(function() App({ worker = 2 }) end)
+assertFails(function() App({ workerRequires = "socket" }) end)
+assertFails(function() simple:get("/empty") end)
+assertFails(function() simple:get("/nil", nil, handler) end)
+assertFails(function() simple:use(nil, handler) end)
+local previousMiddlewares = #simple._middlewares
+assertFails(function() simple:use(handler, false) end)
+assert(#simple._middlewares == previousMiddlewares, "middleware registration must be atomic")
+local previousModules = #simple._workerRequires
+assertFails(function() simple:workerRequires("not-added", nil, "also-not-added") end)
+assert(#simple._workerRequires == previousModules, "module registration must be atomic")
+assertFails(function() App({ workerRequires = { [1] = "socket", [3] = "hole" } }) end)
+assertFails(function() App({ workerRequires = { name = "socket" } }) end)
+for _, method in ipairs({ "get", "post", "head", "put", "patch", "delete" }) do
+    assert(simple[method]({ "/teste/", "/ola", "/people/:id" }, handler) == simple)
+    for _, alias in ipairs({ "/teste", "/ola", "/people/42" }) do
+        local req = { method = method:upper(), path = alias }
+        assert(path.findRoute(simple, req).funcs[1] == handler)
+        if alias == "/people/42" then assert(req.params.id == "42") end
+    end
+end
+assert(simple:get({ "/colon-a", "/colon-b" }, handler) == simple)
+local routeCount = #simple._routes.GET
+for _, invalid in ipairs({ {}, { "/valid", 42 }, { "/valid", "/:bad-name" },
+    { [1] = "/valid", [3] = "/hole" }, { named = "/invalid" } }) do
+    assertFails(function() simple:get(invalid, handler) end)
+    assert(#simple._routes.GET == routeCount, "invalid aliases must not register partially")
+end
+assertFails(function() simple:get({ "/no-handler" }) end)
 app.get("/normalized/", handler)
 app.get("/normalized", function() end)
 assert(path.findRoute(app, { method = "GET", path = "/normalized" }).funcs[1] == handler)

@@ -21,6 +21,7 @@ local controlEscapes = {
 }
 
 local function escapeString(value)
+    if not value:find('[%z\1-\31\\"]') then return value end
     return value
         :gsub("\\", "\\\\")
         :gsub('"', '\\"')

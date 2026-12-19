@@ -1,6 +1,4 @@
-local App = require("veloce.init")
-
-local app = App.new()
+local app = require("veloce")()
 
 app.use(function(req, res, next)
     res.headers["x-powered-by"] = "veloce"
@@ -55,7 +53,6 @@ app.get("/header", function(req, res)
     res.send("header: " .. (req.get("x-teste") or "ausente"))
 end)
 
-app.listen(3000, "0.0.0.0",  function(port, host)
-    print("Sever is running -> http://localhost:".. port)
-    print("HOST : " .. host.. " PORT : " .. port)
+app:listen(3000, "127.0.0.1", function(port)
+    print("Servidor em http://localhost:" .. port)
 end)

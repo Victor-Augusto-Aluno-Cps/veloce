@@ -9,15 +9,45 @@ Install the latest release with `luarocks install veloce`.
 Create an application after installing the package with LuaRocks:
 
 ```lua
-local App = require("veloce")
-local app = App.new()
+local app = require("veloce")()
 
-app.get("/users/:id", function(req, res)
+app:get("/users/:id", function(req, res)
     res.json({ id = req.params.id, search = req.query.q })
 end)
 
-app.listen(3000, "127.0.0.1")
+app:listen(3000, "127.0.0.1")
 ```
+
+`require("veloce").new()` remains supported. Application methods accept both
+dot syntax (`app.get(...)`) and colon syntax (`app:get(...)`). Route registration,
+middleware and worker configuration return the application for chaining.
+Response helpers keep dot syntax, for example `res.status(201).json(data)`.
+
+Register multiple paths with the same handler using a Lua list (`{...}`):
+
+```lua
+app:get({ "/teste", "/ola" }, function(req, res)
+    res.send("Olá!")
+end)
+```
+
+Lists work with all supported HTTP registration methods, route parameters,
+and multiple middleware/handlers. A single string remains supported.
+
+Configure workers when creating the application:
+
+```lua
+local app = require("veloce")({ workers = 4, workerRequires = { "socket" } })
+
+app:get("/health", function(req, res)
+    res.json({ ok = true })
+end):get("/hello/:name", function(req, res)
+    res.send("Hello, " .. req.params.name)
+end)
+```
+
+Unknown configuration options and routes without handlers fail immediately
+with an explanatory error. Each application has its own routes and settings.
 
 Pass an explicit host to `listen` when you want to restrict the bind address;
 without one, the server listens on all interfaces.
@@ -35,6 +65,38 @@ an `Allow` header; `OPTIONS` returns that header with status `204`.
 `require("veloce.utils.json").null`, including when decoding arrays or objects.
 An empty Lua table encodes as `[]`; use `json.object()` to encode `{}`.
 
+## Sending files
+
+```lua
+app:get("/", function(req, res)
+    return res.sendFile("public/index.html")
+end)
+```
+
+`res.sendFile(path, options)` reads a file in binary mode and finishes the response.
+Relative paths use the server's working directory; absolute paths also work.
+Common extensions set the content type automatically, with
+`application/octet-stream` as the fallback. An explicit `res.type(...)` takes
+precedence. Missing files return `404`, permission errors return `403`, and
+other I/O errors return `500` without exposing filesystem paths. `HEAD` sends
+the content length without reading the file body. GET responses include a weak
+content-based ETag and support `If-None-Match` with `304`. Computing that ETag
+still requires reading the file; HEAD omits the ETag. Responses include
+`X-Content-Type-Options: nosniff`. Files are read into memory, not streamed.
+Use application-controlled paths: this helper does not restrict access to a
+public directory or resolve untrusted URL paths safely.
+
+```lua
+res.sendFile("reports/report.pdf", {
+    download = "report.pdf", -- true uses the original filename
+    maxSize = 10 * 1024 * 1024, -- optional byte limit; oversized files return 413
+    cacheControl = "private, max-age=60"
+})
+```
+
+Download filenames are sanitized before writing the header. No root-directory
+sandbox, Last-Modified, streaming or byte ranges are provided by this helper.
+
 ## Concurrency
 
 The server uses a pool of four OS threads by default, so up to four request
@@ -42,6 +104,10 @@ handlers execute at once. Additional requests wait in the bounded queue. Each
 worker handles a request independently, so CPU-heavy handlers can run in
 parallel. Change the pool size before starting the server with `app.workers(8)`
 (valid range: 1–64).
+For example, `local app = require("veloce")({ workers = 8 })` creates eight
+handler threads. Worker count is not a throughput multiplier: lightweight
+routes can perform better with fewer workers because of scheduling and queue
+contention. Measure with your own workload before choosing a pool size.
 Lua Lanes copies the routes, middleware and Lua handler closures into each
 worker; mutable Lua state is therefore worker-local, not shared between threads.
 Load Veloce before native modules used by handlers, then register those modules
@@ -51,7 +117,9 @@ Workers publish responses to a bounded Lua Lanes Linda queue and signal the
 event loop through a non-blocking UDP socket bound to loopback. The event loop
 monitors that socket alongside client sockets with `socket.select`; each wake
 drains all available results, so notifications may be coalesced without losing
-responses. There is no timed polling for worker results, and the loop can sleep
+responses. Results are drained in batches of up to 32 per queue operation;
+requests cross the thread boundary without an extra wrapper table.
+There is no timed polling for worker results, and the loop can sleep
 until a socket event or the next client-idle deadline.
 
 Request headers are limited to 16 KiB, request bodies to 1 MiB, and the server
@@ -62,6 +130,20 @@ requests are supported;
 chunked request bodies and persistent connections are not supported.
 
 The app's routes and middleware must be registered before calling `listen`.
+
+Receive buffers are released before handing completed requests to workers and
+when rejecting requests. Fragmented bodies retain only their declared content
+length; chunk references are released after assembly. Workers drop references
+to their previous request and response before waiting for new jobs. Lua's
+garbage collector determines when unreachable memory is reclaimed; process RSS
+may not immediately decrease. File responses still read the file into memory;
+use `sendFile`'s `maxSize` option to bound that allocation.
+For small files, the read size is capped to the actual file size even when
+`maxSize` is very large. Response helpers become no-ops after completion,
+avoiding redundant JSON encoding and preserving the completed response.
+`res.send(false)` sends the literal text `false`; only nil means an empty body.
+Middleware and worker-module registration validate the entire argument list
+before applying changes, including rejecting nil gaps in module lists.
 
 ## Tests
 
@@ -78,13 +160,52 @@ parallelism check.
 For manual requests in VS Code's REST Client, start the example app with
 `lua main.lua` and run the requests in [`tests/.http`](./tests/.http).
 
+## Performance benchmark
+
+Run from the project root (Node.js and npm are only needed for benchmarking):
+
+```sh
+npm install --prefix /tmp/veloce-perf express@5.3.0
+NODE_PATH=/tmp/veloce-perf/node_modules node tests/benchmark.cjs
+```
+
+The client and the two servers run in separate processes. Both servers use
+one connection per request, 32 concurrent clients, identical response bodies,
+three alternating 3-second measurements per route, and per-route warmup.
+The client checks status and body; results include errors, timeouts and p99.
+Veloce uses Lua 5.1.5 with four workers; Express uses Node v24.22.2.
+Express's optional ETag and identifying header are disabled for this comparison.
+
+Recorded local medians (requests/second):
+
+| Route | Veloce | Express 5.3.0 | Veloce / Express |
+| --- | ---: | ---: | ---: |
+| Text | 2,842 | 3,560 | 79.8% |
+| JSON | 2,903 | 3,700 | 78.5% |
+| Parameter | 2,941 | 3,584 | 82.1% |
+
+All measured requests passed without errors or timeouts. Raw samples are in
+[benchmark-results.json](tests/benchmark-results.json). New runs write to
+`/tmp/veloce-benchmark.json`; override with `VELOCE_BENCH_OUTPUT`.
+Results are environment-specific, short-run microbenchmarks, not a general
+performance guarantee. The load generator shares the host and can limit throughput.
+This does not measure Express's normal keep-alive advantage, file transfer,
+TLS, large routing tables or application workloads. Veloce does not support
+keep-alive. These samples alone cannot establish an optimization speedup
+against an earlier Veloce version.
+
+To explore thread counts, set `VELOCE_BENCH_WORKERS` to `1`, `4` or `8`.
+`VELOCE_BENCH_SECONDS` and `VELOCE_BENCH_REPEATS` control measurement length
+and repetitions (defaults: 3 seconds, 3 repetitions). Use distinct output paths
+through `VELOCE_BENCH_OUTPUT` to preserve each configuration's results.
+
 ## Release
 
-The current release is `1.0.5-1`, sourced from the `v1.0.5` Git tag. After
+The current release is `1.0.6-1`, sourced from the `v1.0.6` Git tag. After
 the tag is available on GitHub, publish both release artifacts with:
 
 ```sh
-luarocks upload veloce-1.0.5-1.rockspec veloce-1.0.5-1.src.rock
+luarocks upload veloce-1.0.6-1.rockspec veloce-1.0.6-1.src.rock
 ```
 
 The source rock contains the exact tagged source tree and can be installed

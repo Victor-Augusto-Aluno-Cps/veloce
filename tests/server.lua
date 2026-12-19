@@ -65,6 +65,65 @@ app.get("/typed", function(req, res)
     res.type("html").send("<p>typed response</p>")
 end)
 
+app.get("/false-body", function(req, res)
+    res.send(false)
+end)
+
+app.get("/finished-response", function(req, res)
+    res.send("finished")
+    local cycle = {}
+    cycle.self = cycle
+    assert(pcall(function()
+        res.json(cycle)
+        res.status("invalid")
+        res.type(false)
+        res.redirect("/ignored")
+    end), "finished response methods must not evaluate new responses")
+end)
+
+app.get("/file-large-limit", function(req, res)
+    return res.sendFile("tests/fixtures/page.HTML", { maxSize = 1e100 })
+end)
+
+app.get("/file", function(req, res)
+    return res.sendFile("README.md")
+end)
+
+app.get("/file-missing", function(req, res)
+    return res.sendFile("tests/nonexistent-send-file.txt")
+end)
+
+app.get("/file-binary", function(req, res)
+    local name = os.tmpname()
+    local file = assert(io.open(name, "wb"))
+    file:write("binary\0\255\r\n")
+    file:close()
+    res.sendFile(name)
+    os.remove(name)
+end)
+
+app.get("/file-html", function(req, res)
+    return res.type("html").status(201).sendFile("LICENSE")
+end)
+
+app.get("/file-auto-type", function(req, res)
+    return res.sendFile("tests/fixtures/page.HTML")
+end)
+
+app.get("/file-download", function(req, res)
+    return res.sendFile("tests/fixtures/page.HTML", {
+        download = 'page"\r\n.html', cacheControl = "public, max-age=60"
+    })
+end)
+
+app.get("/file-limited", function(req, res)
+    return res.sendFile("tests/fixtures/page.HTML", { maxSize = 2 })
+end)
+
+app.get("/file-invalid", function(req, res)
+    return res.sendFile("bad\0path")
+end)
+
 app.head("/head-only", function(req, res)
     res.status(202).send("hidden")
 end)

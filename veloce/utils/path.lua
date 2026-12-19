@@ -6,6 +6,7 @@ function path.decodeUrl(str)
     end
 
     str = tostring(str)
+    if not str:find("[+%%]") then return str end
     str = str:gsub("%+", " ")
     str = str:gsub("%%(%x%x)", function(hex)
         return string.char(tonumber(hex, 16))
@@ -78,6 +79,12 @@ function path.normalize(value)
     end
 
     value = tostring(value)
+
+    if value:sub(1, 1) == "/" and not value:find("[?#]")
+        and not value:find("//", 1, true)
+        and (value == "/" or value:sub(-1) ~= "/") then
+        return value
+    end
 
     value = value:gsub("[?#].*$", "")
 

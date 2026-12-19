@@ -1,0 +1,218 @@
+{
+  "note": "Exploratory short runs: 1 repetition per route, 2 seconds each. Not proof of speedup or superiority.",
+  "runs": [
+    {
+      "node": "v24.22.2",
+      "express": "5.3.0",
+      "workers": 1,
+      "connections": 32,
+      "seconds": 2,
+      "repeats": 1,
+      "connection": "close",
+      "results": [
+        {
+          "name": "veloce",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 2855.249871261697,
+          "p99": 24.194790000000467,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 2712.0306761618526,
+          "p99": 34.58412799999951,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 2865.624517125744,
+          "p99": 30.520806999998968,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 2608.412818868176,
+          "p99": 41.85902899999928,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 3128.726390276301,
+          "p99": 24.266975000000457,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 3302.361690843123,
+          "p99": 26.27172900000005,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        }
+      ]
+    },
+    {
+      "node": "v24.22.2",
+      "express": "5.3.0",
+      "workers": 4,
+      "connections": 32,
+      "seconds": 2,
+      "repeats": 1,
+      "connection": "close",
+      "results": [
+        {
+          "name": "veloce",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 2319.461864600505,
+          "p99": 37.964804999999615,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 3096.868297427235,
+          "p99": 30.215847999999824,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 2790.6348257258132,
+          "p99": 26.903349000000162,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 3521.4050701184215,
+          "p99": 17.810733000000255,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 3069.206395461845,
+          "p99": 23.44119099999989,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 3451.5307400441675,
+          "p99": 18.88197500000024,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        }
+      ]
+    },
+    {
+      "node": "v24.22.2",
+      "express": "5.3.0",
+      "workers": 8,
+      "connections": 32,
+      "seconds": 2,
+      "repeats": 1,
+      "connection": "close",
+      "results": [
+        {
+          "name": "veloce",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 2578.2230867561516,
+          "p99": 33.177750999999716,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/text",
+          "repeat": 0,
+          "rps": 2868.32128741569,
+          "p99": 33.201686000000336,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 2590.8025234225,
+          "p99": 31.81044699999984,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/json",
+          "repeat": 0,
+          "rps": 3386.580693215656,
+          "p99": 25.388018999999986,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "veloce",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 2766.4974230143785,
+          "p99": 26.0581600000005,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        },
+        {
+          "name": "express",
+          "path": "/users/42",
+          "repeat": 0,
+          "rps": 3401.8803125349455,
+          "p99": 20.516037000001234,
+          "errors": 0,
+          "timeouts": 0,
+          "non2xx": 0
+        }
+      ]
+    }
+  ]
+}
